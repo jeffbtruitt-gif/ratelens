@@ -115,6 +115,14 @@
   .acard .glyph{color:var(--up);font-size:12px;margin-top:1px}
   .acard .t{font-size:13px;font-weight:600;color:var(--text)}
   .acard .m{font-size:11.5px;color:var(--text-muted);margin-top:2px}
+  .acard.hit{border-left:3px solid var(--up)}
+  .acard .body{flex:1;min-width:0}
+  .acard .rm{background:none;border:none;color:var(--text-muted);font-size:16px;line-height:1;cursor:pointer;padding:2px 4px}
+  .acard .rm:hover{color:var(--up)}
+  .d-body input,.d-body select{font:600 13px 'Source Sans Pro',sans-serif;color:var(--text);border:1px solid var(--border-strong);border-radius:5px;padding:3px 6px;background:#fff}
+  .d-body input{width:72px}
+  .rform{border:1px solid var(--border);border-radius:8px;background:var(--bg-muted);padding:12px;margin-top:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+  .rform select{max-width:100%}
   .loading{padding:60px 0;text-align:center;color:var(--text-muted);font-size:14px}
 </style>
 </head>
@@ -139,7 +147,7 @@
       <div class="hright">
         <div class="pill"><span class="dot"></span><span class="lbl">Sources current</span><span class="ts num" id="stamp"></span></div>
         <button class="btn alertbtn" id="alertBtn" onclick="openAlerts()">
-          <span class="unread" id="unread"></span>Alerts <span class="cbadge" id="alertCount">0</span>
+          <span class="unread" id="unread" style="display:none"></span>Alerts <span class="cbadge" id="alertCount">0</span>
         </button>
       </div>
     </div>
@@ -165,7 +173,7 @@ const FAMILIES = {
   treasury: {
     name:'US Treasury', kind:'curve',
     source:'U.S. Treasury H.15 · constant maturity par yields',
-    footnote:'Source: U.S. Department of the Treasury daily par yield curve. Changes shown in basis points.',
+    footnote:'Source: U.S. Department of the Treasury daily par yield curve. Changes shown in basis points. No 30-year was published from Feb 2002 to Feb 2006; 20-year begins Oct 1993, 1-month Jul 2001.',
     kpiKeys:['1m','3m','1y','2y','5y','10y','20y','30y'],
     defaultTenor:'10y', staticKpis:true,
     // derived series for the history chart: [key, long name, chip label, series id, long leg, short leg]; values in bp
@@ -183,19 +191,19 @@ const FAMILIES = {
       ['20y','20 Year','20y','UST_PAR_20Y'],
       ['30y','30 Year','30y','UST_PAR_30Y'],
     ],
-    alerts:['UST 30yr above 5.30% threshold','2s10s wider than 30bp']
+    alerts:[{series:'UST_PAR_30Y',op:'above',value:5.30},{series:'SPREAD_10Y_2Y',op:'above',value:30}]
   },
   prime: {
     name:'Prime', kind:'levels', stepped:true,
     source:'Bank prime loan rate · FOMC target · IORB',
-    footnote:'Prime and IORB from the Federal Reserve H.15; fed funds is the FOMC target range upper bound.',
+    footnote:'Prime and IORB from the Federal Reserve H.15; fed funds is the FOMC target range upper bound (range began Dec 2008). IORB begins Jul 2021.',
     defaultTenor:'prime',
     tenors:[
       ['prime','Prime Rate','Prime','PRIME'],
       ['ff','Fed Funds (upper)','FF','FED_FUNDS_TARGET_UPPER'],
       ['iorb','IORB','IORB','IORB'],
     ],
-    alerts:['Prime changes by any amount']
+    alerts:[{series:'PRIME',op:'move',value:1}]
   },
   mortgage: {
     name:'Mortgage', kind:'levels',
@@ -206,7 +214,7 @@ const FAMILIES = {
       ['30y','30yr Fixed','30yr','MORTGAGE_30Y_FRM'],
       ['15y','15yr Fixed','15yr','MORTGAGE_15Y_FRM'],
     ],
-    alerts:['30yr PMMS above 6.75%']
+    alerts:[{series:'MORTGAGE_30Y_FRM',op:'above',value:6.75}]
   }
 };
 
@@ -220,19 +228,10 @@ async function getJSON(path){
   if(!r.ok) throw new Error(path+' → '+r.status);
   return r.json();
 }
-async function pullObs(ids){
-  const out=[]; const size=1000; let from=0;
-  const inlist='('+ids.join(',')+')';
-  while(true){
-    const rows=await getJSON(`/rate_observations?series_id=in.${inlist}&select=series_id,obs_date,rate&order=obs_date.asc,series_id.asc&limit=${size}&offset=${from}`);
-    out.push(...rows);
-    if(rows.length<size) break;
-    from+=size;
-  }
-  return out;
-}
+// rate_history is a view with one row per series: {series_id, dates:[...], rates:[...]}
+async function pullHistory(ids){ return getJSON(`/rate_history?series_id=in.(${ids.join(',')})&select=series_id,dates,rates`); }
 
-const state={ tab:'home', fam:{}, alertsRead:false };
+const state={ tab:'home', fam:{}, newRule:false };
 let DATA={dateAxis:[],dates:[],byId:{}}; // populated by boot(); never null so render can't crash
 
 function pctOrDash(v){ return v==null?'—':v.toFixed(2)+'%'; }
@@ -241,15 +240,18 @@ function bpColor(v){ return v==null?FLAT:v>0?UP:v<0?DOWN:FLAT; }
 function fmtRow(d){ return d.getDate()+' '+MON[d.getMonth()]+' '+d.getFullYear(); }
 function fmtShort(d){ return d.getDate()+' '+MON[d.getMonth()]; }
 
+const MAX_CARRY_MS=14*86400000;
 function shapeData(rows){
   const dateSet=new Set(), perId={};
-  for(const r of rows){ dateSet.add(r.obs_date); (perId[r.series_id]=perId[r.series_id]||{})[r.obs_date]=+r.rate; }
+  for(const r of rows){ const m=perId[r.series_id]={}; r.dates.forEach((d,i)=>{ dateSet.add(d); m[d]=+r.rates[i]; }); }
   const dates=[...dateSet].sort();
   const dateAxis=dates.map(s=>{const [y,m,d]=s.split('-').map(Number);return new Date(y,m-1,d);});
   const byId={};
   for(const id in perId){
-    const map=perId[id]; let last=null; const arr=dates.map(ds=>{ if(map[ds]!=null) last=map[ds]; return map[ds]!=null?map[ds]:last; });
-    byId[id]=arr;
+    // Carry a value forward between publications (weekly PMMS, holidays), but not across a real gap
+    // such as the 30-year bond's 2002-2006 hiatus.
+    const map=perId[id]; let last=null, at=0;
+    byId[id]=dates.map((ds,i)=>{ if(map[ds]!=null){ last=map[ds]; at=+dateAxis[i]; } return last!=null && dateAxis[i]-at<=MAX_CARRY_MS ? last : null; });
   }
   for(const f of Object.values(FAMILIES)) for(const sp of (f.spreads||[])){
     const a=byId[sp[4]], b=byId[sp[5]]; if(!a||!b) continue;
@@ -295,12 +297,13 @@ function renderTabs(){
 }
 function setTab(id){ state.tab=id; renderTabs(); render(); window.scrollTo(0,0); }
 
-function famState(id){ return state.fam[id]||(state.fam[id]={selectedTenor:FAMILIES[id].defaultTenor,curveDates:['today'],range:'Max',expanded:{daily:false,curve:false,hist:false},matrixExpanded:false,matrixFreq:'Daily'}); }
+function famState(id){ return state.fam[id]||(state.fam[id]={selectedTenor:FAMILIES[id].defaultTenor,curveDates:['today'],range:'5Y',expanded:{daily:false,curve:false,hist:false},matrixExpanded:false,matrixFreq:'Daily'}); }
 
 function hasData(id){ return !!DATA && FAMILIES[id].tenors.some(t=>DATA.byId[t[3]]); }
 
 function render(){
   const main=document.getElementById('main');
+  if(_tt) _tt.style.opacity=0;
   if(!DATA) DATA={dateAxis:[],dates:[],byId:{}};
   main.innerHTML='';
   if(state.tab==='home'){ main.append(renderHome()); return; }
@@ -411,6 +414,8 @@ const DATE_PRESETS=[
   {key:'1y',label:'1 year ago',months:12,color:'#D9822B'},
   {key:'2y',label:'2 years ago',months:24,color:'#B4462F'},
   {key:'3y',label:'3 years ago',months:36,color:'#7A4FA3'},
+  {key:'5y',label:'5 years ago',months:60,color:'#C2528B'},
+  {key:'10y',label:'10 years ago',months:120,color:'#6B7A85'},
 ];
 const SHADES=['#12284C','#2563A8','#3C79B4','#7FA9D4','#B9D2EA'];
 // Axis index for a preset: the last business day on or before the calendar lookback; -1 if before our history.
@@ -459,13 +464,13 @@ function renderHistory(id){
   }
   c.append(tchips);
   const rchips=el('<div class="chips"></div>');
-  for(const r of ['1Y','5Y','Max']){ const chip=el(`<button class="chip ${fs.range===r?'on':''}">${r}</button>`); chip.onclick=()=>{fs.range=r;render();}; rchips.append(chip); }
+  for(const r of ['1Y','3Y','5Y','10Y','Max']){ const chip=el(`<button class="chip ${fs.range===r?'on':''}">${r}</button>`); chip.onclick=()=>{fs.range=r;render();}; rchips.append(chip); }
   c.append(rchips);
   c.append(el(`<div class="chart-wrap" style="height:262px"><canvas id="c-${id}-hist"></canvas></div>`));
   pending.push(()=>drawHistChart(id,`c-${id}-hist`));
   const m=metrics(selT[3]);
   const win=histWindow(id);
-  const vals=win.vals;
+  const vals=win.vals.filter(v=>v!=null);
   if(vals.length){
     const lo=Math.min(...vals),hi=Math.max(...vals),avg=vals.reduce((a,b)=>a+b,0)/vals.length;
     const pctile=(hi>lo)?((m.latest-lo)/(hi-lo)*100):50;
@@ -531,9 +536,10 @@ function histSeries(id){ const f=FAMILIES[id], k=famState(id).selectedTenor; ret
 function histWindow(id){
   const fs=famState(id); const t=histSeries(id);
   const arr=DATA.byId[t[3]]||[]; const N=arr.length;
-  const span={'1Y':252,'5Y':1260,'Max':N}[fs.range]||N;
+  const span={'1Y':252,'3Y':756,'5Y':1260,'10Y':2520,'Max':N}[fs.range]||N;
   const start=Math.max(0,N-span);
-  const idxs=[]; for(let i=start;i<N;i++) if(arr[i]!=null) idxs.push(i);
+  let a=start, b=N-1; while(a<N&&arr[a]==null) a++; while(b>=a&&arr[b]==null) b--;  // trim the ends, keep interior gaps
+  const idxs=[]; for(let i=a;i<=b;i++) idxs.push(i);
   return {idxs,vals:idxs.map(i=>arr[i]),dates:idxs.map(i=>DATA.dateAxis[i]),tenor:t};
 }
 
@@ -556,7 +562,7 @@ function drawLevelsChart(id,cid){
   const f=FAMILIES[id]; const w=histWindowAll(id,252);
   const colors=[NAVY,MID,LIGHT,PALE];
   const ds=f.tenors.filter(t=>DATA.byId[t[3]]).map((t,i)=>({
-    label:t[1],data:w.idxs.map(ix=>DATA.byId[t[3]][ix]),
+    label:t[1],dates:w.dates,data:w.idxs.map(ix=>DATA.byId[t[3]][ix]),
     borderColor:colors[i%4],backgroundColor:colors[i%4],borderWidth:2,pointRadius:0,
     stepped:!!f.stepped,tension:f.stepped?0:.25}));
   charts[cid]=new Chart(cv,{type:'line',data:{labels:w.dates.map(fmtShort),datasets:ds},options:baseOpts(v=>v)});
@@ -566,7 +572,7 @@ function drawHistChart(id,cid){
   destroyChart(cid); const cv=document.getElementById(cid); if(!cv||!cv.clientWidth) return;
   const w=histWindow(id), bp=(FAMILIES[id].spreads||[]).includes(w.tenor);
   charts[cid]=new Chart(cv,{type:'line',data:{labels:w.dates.map(w.dates.length>420?fmtLong:fmtShort),
-    datasets:[{label:w.tenor[1],data:w.vals,unit:bp?'bp':'%',borderColor:NAVY,backgroundColor:'rgba(133,183,235,.28)',borderWidth:2,
+    datasets:[{label:w.tenor[1],data:w.vals,dates:w.dates,unit:bp?'bp':'%',borderColor:NAVY,backgroundColor:'rgba(133,183,235,.28)',borderWidth:2,
       fill:bp?{target:'origin',above:'rgba(133,183,235,.28)',below:'rgba(180,70,47,.18)'}:true,pointRadius:0,pointHoverRadius:5,tension:.25}]},
     options:baseOpts(v=>v,!bp,bp)});
 }
@@ -581,12 +587,13 @@ function baseOpts(xfmt,zero,bp){
       y}};
 }
 
-let _tt=null;
+var _tt=null;
 function extTooltip(ctx){
   const {chart,tooltip}=ctx;
   if(!_tt){ _tt=document.createElement('div'); _tt.style.cssText='position:fixed;pointer-events:none;opacity:0;transition:opacity .1s;background:#fff;border:.5px solid #e2e5ea;border-left:3px solid #12284C;border-radius:8px;padding:9px 14px 9px 12px;width:270px;box-shadow:0 4px 12px rgba(0,0,0,.12);z-index:60;font-family:'+FONT; document.body.appendChild(_tt); }
   if(tooltip.opacity===0){ _tt.style.opacity=0; return; }
-  const title=tooltip.title[0]||'';
+  const p0=tooltip.dataPoints&&tooltip.dataPoints[0];
+  const title=p0&&p0.dataset.dates ? fmtRow(p0.dataset.dates[p0.dataIndex]) : (tooltip.title[0]||'');
   let html=`<div style="font-size:11px;font-weight:700;color:#12284C;letter-spacing:.06em;text-transform:uppercase;margin-bottom:7px">${title}</div>`;
   tooltip.dataPoints.forEach(dp=>{
     const col=dp.dataset.borderColor;
@@ -601,15 +608,77 @@ function extTooltip(ctx){
 }
 
 /* ============================ ALERTS ============================ */
-function openAlerts(){ state.alertsRead=true; document.getElementById('unread').style.display='none';
-  document.getElementById('overlay').style.display='block'; document.getElementById('drawer').classList.add('open'); renderDrawer(); }
+// Rules are evaluated in the page against the latest warehouse data. Defaults come from each family's
+// config; edits are saved in this browser only.
+const RULES_KEY='ratelens.rules.v1', SEEN_KEY='ratelens.seen.v1', MOVE_WINDOW=5;
+const OPS={above:'is above',below:'is below',move:'moves at least'};
+const SERIES={};
+for(const f of Object.values(FAMILIES)){
+  f.tenors.forEach(t=>SERIES[t[3]]={name:(f.kind==='curve'?'UST ':f.name==='Mortgage'?'Mortgage ':'')+t[1],fam:f.name,bp:false});
+  (f.spreads||[]).forEach(t=>SERIES[t[3]]={name:t[1],fam:f.name,bp:true});
+}
+function stored(k,v){ try{ if(v===undefined) return JSON.parse(localStorage.getItem(k)); if(v===null) localStorage.removeItem(k); else localStorage.setItem(k,JSON.stringify(v)); }catch(e){} return null; }
+const validRule=r=> r && SERIES[r.series] && OPS[r.op] && Number.isFinite(r.value) && (r.op!=='move'||r.value>0);
+const defaultRules=()=>Object.values(FAMILIES).flatMap(f=>(f.alerts||[]).map(a=>({...a})));
+function loadRules(){ const s=stored(RULES_KEY); return Array.isArray(s)?s.filter(validRule):defaultRules(); }
+let rules=loadRules();
+const ruleUnit=r=> r.op==='move'||SERIES[r.series].bp ? 'bp' : '%';
+
+// → {hit, date, detail}. Level rules: date = when the current breach began (or was last true).
+// Move rules: hit if any single business-day change in the last MOVE_WINDOW days was large enough.
+function evalRule(r){
+  const arr=DATA.byId[r.series]||[], bp=SERIES[r.series].bp;
+  let i=arr.length-1; while(i>=0&&arr[i]==null) i--;
+  if(i<0) return {hit:false,detail:'No data'};
+  const now='Now '+(bp?arr[i]+'bp':arr[i].toFixed(2)+'%');
+  if(r.op==='move'){
+    for(let k=i;k>0;k--){
+      if(arr[k]==null||arr[k-1]==null) continue;
+      const d=Math.round((arr[k]-arr[k-1])*(bp?1:100));
+      if(Math.abs(d)>=r.value){ const hit=i-k<MOVE_WINDOW; return {hit,date:DATA.dates[k],detail:`${now} · ${hit?'moved':'last moved'} ${bpTxt(d)} on ${fmtRow(DATA.dateAxis[k])}`}; }
+    }
+    return {hit:false,detail:now};
+  }
+  const met=k=> arr[k]!=null && (r.op==='above'?arr[k]>r.value:arr[k]<r.value);
+  if(met(i)){ let k=i; while(k>0&&met(k-1)) k--; return {hit:true,date:DATA.dates[k],detail:`${now} · since ${fmtRow(DATA.dateAxis[k])}`}; }
+  let k=i; while(k>=0&&!met(k)) k--;
+  return {hit:false,detail:now+(k>=0?` · last met ${fmtRow(DATA.dateAxis[k])}`:'')};
+}
+function evaluated(){ return rules.map((r,i)=>({r,i,...evalRule(r)})); }
+const hitKey=e=>[e.r.series,e.r.op,e.r.value,e.date].join('|');
+function updateBadges(){
+  const hits=evaluated().filter(e=>e.hit), seen=stored(SEEN_KEY)||[];
+  for(const id of ['alertCount','drawerCount']){ const b=document.getElementById(id); b.textContent=hits.length; b.style.background=hits.length?'':FLAT; }
+  document.getElementById('unread').style.display=hits.some(e=>!seen.includes(hitKey(e)))?'block':'none';
+}
+function saveRules(){ stored(RULES_KEY,rules); renderDrawer(); markSeen(); }
+function markSeen(){ stored(SEEN_KEY,evaluated().filter(e=>e.hit).map(hitKey)); updateBadges(); }
+function openAlerts(){ document.getElementById('overlay').style.display='block'; document.getElementById('drawer').classList.add('open'); renderDrawer(); markSeen(); }
 function closeAlerts(){ document.getElementById('overlay').style.display='none'; document.getElementById('drawer').classList.remove('open'); }
+function setRuleValue(i,inp){ const v=parseFloat(inp.value), r={...rules[i],value:v}; if(!validRule(r)){ inp.value=rules[i].value; return; } rules[i]=r; saveRules(); }
+function removeRule(i){ rules.splice(i,1); saveRules(); }
+function resetRules(){ stored(RULES_KEY,null); rules=defaultRules(); state.newRule=false; renderDrawer(); markSeen(); }
+function toggleNewRule(){ state.newRule=!state.newRule; renderDrawer(); }
+function newRuleUnit(){ const g=id=>document.getElementById(id).value; document.getElementById('nrUnit').textContent=ruleUnit({series:g('nrSeries'),op:g('nrOp')}); }
+function addRule(){
+  const g=id=>document.getElementById(id), r={series:g('nrSeries').value,op:g('nrOp').value,value:parseFloat(g('nrVal').value)};
+  if(!validRule(r)){ g('nrVal').focus(); g('nrVal').style.borderColor=UP; return; }
+  rules.push(r); state.newRule=false; saveRules();
+}
+function ruleCard(e){
+  const s=SERIES[e.r.series], u=ruleUnit(e.r);
+  return `<div class="acard ${e.hit?'hit':''}"><div class="body"><div class="t">${s.name} ${OPS[e.r.op]} <input type="number" step="${u==='bp'?1:0.05}" value="${e.r.value}" aria-label="Threshold for ${s.name}" onchange="setRuleValue(${e.i},this)"> ${u}${e.r.op==='move'?' in a day':''}</div><div class="m num">${e.detail}</div></div><button class="rm" aria-label="Remove rule for ${s.name}" onclick="removeRule(${e.i})">×</button></div>`;
+}
 function renderDrawer(){
-  const feed=[]; for(const id in FAMILIES){ (FAMILIES[id].alerts||[]).forEach(a=>feed.push([FAMILIES[id].name,a])); }
-  let html='<div class="grp">Active rules</div>';
-  feed.forEach(([fam,a])=>{ html+=`<div class="acard"><span class="glyph">▲</span><div><div class="t">${a}</div><div class="m">${fam}</div></div></div>`; });
-  html+='<div style="margin-top:14px;display:flex;gap:8px"><button class="btn primary">New rule</button><button class="btn">Manage thresholds</button></div>';
-  html+='<div class="footnote" style="margin-top:14px">Alert evaluation is stubbed in this build — rules render from each family config. Wire to the observations table to trigger on live thresholds.</div>';
+  const all=evaluated(), hits=all.filter(e=>e.hit), rest=all.filter(e=>!e.hit);
+  let html=`<div class="grp">Triggered</div>${hits.map(ruleCard).join('')||'<div class="footnote">Nothing has crossed a threshold.</div>'}`;
+  if(rest.length) html+=`<div class="grp">Watching</div>${rest.map(ruleCard).join('')}`;
+  if(state.newRule){
+    const opts=Object.entries(SERIES).map(([id,s])=>`<option value="${id}">${s.name}</option>`).join('');
+    html+=`<div class="rform"><select id="nrSeries" aria-label="Rate" onchange="newRuleUnit()">${opts}</select><select id="nrOp" aria-label="Condition" onchange="newRuleUnit()">${Object.entries(OPS).map(([k,l])=>`<option value="${k}">${l}</option>`).join('')}</select><span><input id="nrVal" type="number" step="any" aria-label="Threshold"> <span id="nrUnit">%</span></span><button class="btn primary" onclick="addRule()">Add</button></div>`;
+  }
+  html+=`<div style="margin-top:14px;display:flex;gap:8px"><button class="btn ${state.newRule?'':'primary'}" onclick="toggleNewRule()">${state.newRule?'Cancel':'New rule'}</button><button class="btn" onclick="resetRules()">Reset to defaults</button></div>`;
+  html+=`<div class="footnote" style="margin-top:14px">Checked against the latest rates each time the page loads. Daily-move rules stay triggered for ${MOVE_WINDOW} business days. Your changes are saved in this browser only.</div>`;
   document.getElementById('drawerBody').innerHTML=html;
 }
 
@@ -617,17 +686,15 @@ function renderDrawer(){
 async function boot(){
   renderTabs();
   document.getElementById('stamp').textContent='· '+fmtRow(new Date());
-  const cnt=Object.values(FAMILIES).reduce((a,f)=>a+(f.alerts?f.alerts.length:0),0);
-  document.getElementById('alertCount').textContent=cnt; document.getElementById('drawerCount').textContent=cnt;
   let err=null;
   try{
     const allIds=[]; for(const id in FAMILIES) FAMILIES[id].tenors.forEach(t=>allIds.push(t[3]));
-    const rows=await pullObs(allIds);
+    const rows=await pullHistory(allIds);
     DATA=shapeData(rows);
   }catch(e){ err=e; console.warn('warehouse fetch failed:', e); }
   const n=DATA.dateAxis.length;
   document.getElementById('stamp').textContent = n? '· as of '+fmtRow(DATA.dateAxis[n-1]) : '· no data loaded';
-  render();
+  render(); updateBadges();
   if(err){
     const b=el(`<div class="card" style="border-color:#D7DBE0"><div class="notice">Couldn't load rates from Supabase in this view: ${err.message}.<br><br>This is almost always the preview sandbox blocking a cross-origin request — <b>open the file directly in a browser or host it (e.g. GitHub Pages) and it will load.</b></div></div>`);
     document.getElementById('main').prepend(b);
