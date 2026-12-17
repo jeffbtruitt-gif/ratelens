@@ -55,6 +55,8 @@
   .kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(126px,1fr));gap:10px;margin:4px 0 16px}
   .kpi{border:1px solid var(--border);border-radius:8px;padding:11px 13px;background:var(--bg-subtle);cursor:pointer}
   .kpi:hover{border-color:var(--blue)}
+  .kpi.static{cursor:default}
+  .kpi.static:hover{border-color:var(--border)}
   .kpi.sel{border-color:var(--navy);box-shadow:inset 0 0 0 1px var(--navy)}
   .kpi .k-lbl{font-size:10px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--text-muted)}
   .kpi .k-val{font-size:25px;font-weight:700;color:var(--navy);margin-top:3px}
@@ -86,6 +88,9 @@
   .chip{border:1px solid var(--border);background:#fff;color:var(--text-secondary);border-radius:6px;padding:3px 10px;font:600 12px 'Source Sans Pro';cursor:pointer;user-select:none}
   .chip.on{background:var(--navy);border-color:var(--navy);color:#fff}
   .chip:disabled{opacity:.4;cursor:not-allowed}
+  .legend{display:flex;gap:6px 18px;flex-wrap:wrap;margin-top:10px;font-size:12.5px;color:var(--text-secondary)}
+  .legend span{display:inline-flex;align-items:center;gap:7px}
+  .legend i{width:16px;height:3px;border-radius:2px;display:block}
   .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-top:12px}
   .stat{border:1px dashed var(--border-strong);border-radius:8px;padding:9px 12px;background:var(--bg-muted)}
   .stat .s-lbl{font-size:10px;font-weight:700;letter-spacing:.09em;text-transform:uppercase;color:var(--text-muted)}
@@ -162,7 +167,9 @@ const FAMILIES = {
     source:'U.S. Treasury H.15 · constant maturity par yields',
     footnote:'Source: U.S. Department of the Treasury daily par yield curve. Changes shown in basis points.',
     kpiKeys:['1m','3m','1y','2y','5y','10y','20y','30y'],
-    defaultTenor:'10y',
+    defaultTenor:'10y', staticKpis:true,
+    // derived series for the history chart: [key, long name, chip label, series id, long leg, short leg]; values in bp
+    spreads:[['10y2y','10 Year minus 2 Year spread','10y–2y spread','SPREAD_10Y_2Y','UST_PAR_10Y','UST_PAR_2Y']],
     tenors:[
       ['1m','1 Month','1m','UST_PAR_1MO'],
       ['3m','3 Month','3m','UST_PAR_3MO'],
@@ -217,7 +224,7 @@ async function pullObs(ids){
   const out=[]; const size=1000; let from=0;
   const inlist='('+ids.join(',')+')';
   while(true){
-    const rows=await getJSON(`/rate_observations?series_id=in.${inlist}&select=series_id,obs_date,rate&order=obs_date.asc&limit=${size}&offset=${from}`);
+    const rows=await getJSON(`/rate_observations?series_id=in.${inlist}&select=series_id,obs_date,rate&order=obs_date.asc,series_id.asc&limit=${size}&offset=${from}`);
     out.push(...rows);
     if(rows.length<size) break;
     from+=size;
@@ -243,6 +250,18 @@ function shapeData(rows){
   for(const id in perId){
     const map=perId[id]; let last=null; const arr=dates.map(ds=>{ if(map[ds]!=null) last=map[ds]; return map[ds]!=null?map[ds]:last; });
     byId[id]=arr;
+  }
+  for(const f of Object.values(FAMILIES)) for(const sp of (f.spreads||[])){
+    const a=byId[sp[4]], b=byId[sp[5]]; if(!a||!b) continue;
+    byId[sp[3]]=a.map((v,i)=> v==null||b[i]==null ? null : Math.round((v-b[i])*100));
+  }
+  // IORB and fed funds post on weekends and holidays. Keep only Treasury business days (after carrying
+  // values forward) so that one step along the axis is one trading day.
+  const ust=FAMILIES.treasury.tenors.map(t=>perId[t[3]]).filter(Boolean);
+  if(ust.length){
+    const keep=dates.map((d,i)=>i).filter(i=>ust.some(m=>m[dates[i]]!=null));
+    for(const id in byId) byId[id]=keep.map(i=>byId[id][i]);
+    return {dateAxis:keep.map(i=>dateAxis[i]),dates:keep.map(i=>dates[i]),byId};
   }
   return {dateAxis,dates,byId};
 }
@@ -276,7 +295,7 @@ function renderTabs(){
 }
 function setTab(id){ state.tab=id; renderTabs(); render(); window.scrollTo(0,0); }
 
-function famState(id){ return state.fam[id]||(state.fam[id]={selectedTenor:FAMILIES[id].defaultTenor,curveDates:[0],range:'Max',expanded:{daily:false,curve:false,hist:false},matrixExpanded:false,matrixFreq:'Daily'}); }
+function famState(id){ return state.fam[id]||(state.fam[id]={selectedTenor:FAMILIES[id].defaultTenor,curveDates:['today'],range:'Max',expanded:{daily:false,curve:false,hist:false},matrixExpanded:false,matrixFreq:'Daily'}); }
 
 function hasData(id){ return !!DATA && FAMILIES[id].tenors.some(t=>DATA.byId[t[3]]); }
 
@@ -345,16 +364,16 @@ function renderDaily(id){
   const kg=el('<div class="kpis"></div>');
   for(const k of keys){
     const t=f.tenors.find(x=>x[0]===k); if(!t) continue; const m=metrics(t[3]); if(!m) continue;
-    const tile=el(`<div class="kpi ${fs.selectedTenor===k?'sel':''}">
+    const tile=el(`<div class="kpi ${f.staticKpis?'static':fs.selectedTenor===k?'sel':''}">
       <div class="k-lbl">${t[2]}</div><div class="k-val num">${pctOrDash(m.latest)}</div>
       <div class="k-chg num" style="color:${bpColor(m.d1)}">${bpTxt(m.d1)}</div></div>`);
-    tile.onclick=()=>{ fs.selectedTenor=k; render(); };
+    if(!f.staticKpis) tile.onclick=()=>{ fs.selectedTenor=k; render(); };
     kg.append(tile);
   }
   c.append(kg);
   const note = f.kind==='curve' ? 'Today drawn darkest; each earlier date lighter' : 'Recent levels';
   c.append(el(`<div class="chart-wrap" style="height:190px"><canvas id="c-${id}-daily"></canvas></div><div class="chart-note">${note}</div>`));
-  pending.push(()=> f.kind==='curve'? drawCurveChart(id,`c-${id}-daily`,[0,1,5,21]) : drawLevelsChart(id,`c-${id}-daily`));
+  pending.push(()=> f.kind==='curve'? drawCurveChart(id,`c-${id}-daily`,recentCurves()) : drawLevelsChart(id,`c-${id}-daily`));
   const bar=el(`<div class="collapse ${fs.expanded.daily?'open':''}"><span class="caret">${fs.expanded.daily?'▼':'▶'}</span><span class="c-lbl">All tenors — 1D / 1W / 1M / YTD / 52-week range</span><span class="c-hint">${f.tenors.length} tenors</span></div>`);
   bar.onclick=()=>{ fs.expanded.daily=!fs.expanded.daily; render(); };
   c.append(bar);
@@ -381,34 +400,60 @@ function renderDaily(id){
 }
 function pickTenor(id,k){ famState(id).selectedTenor=k; render(); }
 
-const DATE_PRESETS=[['Today',0],['Yesterday',1],['1 week ago',5],['1 month ago',21],['3 months ago',63],['6 months ago',126]];
+// Each preset keeps its own color, so a curve doesn't change color as others are toggled.
+const DATE_PRESETS=[
+  {key:'today',label:'Today',color:'#12284C'},
+  {key:'prev',label:'Yesterday',color:'#2563A8'},
+  {key:'1w',label:'1 week ago',days:7,color:'#7FA9D4'},
+  {key:'1m',label:'1 month ago',months:1,color:'#1F9E9A'},
+  {key:'3m',label:'3 months ago',months:3,color:'#2E9152'},
+  {key:'6m',label:'6 months ago',months:6,color:'#9AA63A'},
+  {key:'1y',label:'1 year ago',months:12,color:'#D9822B'},
+  {key:'2y',label:'2 years ago',months:24,color:'#B4462F'},
+  {key:'3y',label:'3 years ago',months:36,color:'#7A4FA3'},
+];
 const SHADES=['#12284C','#2563A8','#3C79B4','#7FA9D4','#B9D2EA'];
+// Axis index for a preset: the last business day on or before the calendar lookback; -1 if before our history.
+function presetIdx(p){
+  const ax=DATA.dateAxis, last=ax.length-1; if(last<0) return -1;
+  if(p.key==='today') return last;
+  if(p.key==='prev') return last-1;
+  const d=ax[last]; let target;
+  if(p.days) target=new Date(d.getFullYear(),d.getMonth(),d.getDate()-p.days);
+  else { const y=d.getFullYear(), m=d.getMonth()-p.months; target=new Date(y,m,Math.min(d.getDate(),new Date(y,m+1,0).getDate())); }
+  let i=last; while(i>=0&&ax[i]>target) i--; return i;
+}
+function recentCurves(){
+  const last=DATA.dateAxis.length-1;
+  return [0,1,5,21].filter(o=>last-o>=0).map((o,i)=>({idx:last-o,color:SHADES[i],today:o===0,label:(o===0?'Today ':'')+fmtRow(DATA.dateAxis[last-o])}));
+}
 function renderCurve(id){
   const f=FAMILIES[id]; const fs=famState(id);
   const c=el('<div class="card"></div>');
   c.append(el(`<div class="sec-head"><div class="badge-num">2</div><div><h2>Interest rate curve</h2><div class="subhead">Pick one or more dates; each selected date draws its curve</div></div></div>`));
-  const maxIdx=DATA.dateAxis.length-1;
-  const chipRow=el('<div class="chips"></div>');
-  for(const [lbl,off] of DATE_PRESETS){
-    const avail=maxIdx-off>=0;
-    const on=fs.curveDates.includes(off);
-    const chip=el(`<button class="chip ${on?'on':''}" ${avail?'':'disabled'}>${lbl}</button>`);
-    if(avail) chip.onclick=()=>{ const i=fs.curveDates.indexOf(off); if(i>=0){ if(fs.curveDates.length>1) fs.curveDates.splice(i,1);} else fs.curveDates.push(off); render(); };
+  const chipRow=el('<div class="chips"></div>'), curves=[];
+  for(const p of DATE_PRESETS){
+    const idx=presetIdx(p), avail=idx>=0, on=avail&&fs.curveDates.includes(p.key);
+    if(on) curves.push({idx,color:p.color,today:p.key==='today',label:p.label+' · '+fmtRow(DATA.dateAxis[idx])});
+    const chip=el(`<button class="chip ${on?'on':''}" ${avail?'':'disabled'}>${p.label}</button>`);
+    if(avail) chip.onclick=()=>{ const i=fs.curveDates.indexOf(p.key); if(i>=0){ if(fs.curveDates.length>1) fs.curveDates.splice(i,1);} else fs.curveDates.push(p.key); render(); };
     chipRow.append(chip);
   }
   c.append(chipRow);
   c.append(el(`<div class="chart-wrap" style="height:262px"><canvas id="c-${id}-curve"></canvas></div>`));
-  pending.push(()=>drawCurveChart(id,`c-${id}-curve`,[...fs.curveDates].sort((a,b)=>b-a)));
+  c.append(el(`<div class="legend num">${curves.map(v=>`<span><i style="background:${v.color}"></i>${v.label}</span>`).join('')}</div>`));
+  pending.push(()=>drawCurveChart(id,`c-${id}-curve`,curves));
   return c;
 }
 
 function renderHistory(id){
   const f=FAMILIES[id]; const fs=famState(id);
   const c=el('<div class="card"></div>');
-  const selT=f.tenors.find(t=>t[0]===fs.selectedTenor)||f.tenors[0];
-  c.append(el(`<div class="sec-head"><div class="badge-num">3</div><div><h2>Historical rates</h2><div class="subhead">${selT[1]} over time</div></div></div>`));
+  const selT=histSeries(id), isSpread=(f.spreads||[]).includes(selT);
+  const fmt=v=> isSpread ? Math.round(v)+'bp' : v.toFixed(2)+'%';
+  c.append(el(`<div class="sec-head"><div class="badge-num">3</div><div><h2>Historical rates</h2><div class="subhead">${selT[1]} over time${isSpread?' · below zero means the curve is inverted':''}</div></div></div>`));
   const tchips=el('<div class="chips"></div>');
-  for(const t of f.tenors){ if(!DATA.byId[t[3]]) continue;
+  for(const t of [...f.tenors,...(f.spreads||[])]){ if(!DATA.byId[t[3]]) continue;
     const chip=el(`<button class="chip ${fs.selectedTenor===t[0]?'on':''}">${t[2]}</button>`);
     chip.onclick=()=>{ fs.selectedTenor=t[0]; render(); }; tchips.append(chip);
   }
@@ -425,9 +470,10 @@ function renderHistory(id){
     const lo=Math.min(...vals),hi=Math.max(...vals),avg=vals.reduce((a,b)=>a+b,0)/vals.length;
     const pctile=(hi>lo)?((m.latest-lo)/(hi-lo)*100):50;
     const stats=el('<div class="stats"></div>');
-    stats.append(el(`<div class="stat"><div class="s-lbl">Range high</div><div class="s-val num">${hi.toFixed(2)}%</div></div>`));
-    stats.append(el(`<div class="stat"><div class="s-lbl">Range low</div><div class="s-val num">${lo.toFixed(2)}%</div></div>`));
-    stats.append(el(`<div class="stat"><div class="s-lbl">Average</div><div class="s-val num">${avg.toFixed(2)}%</div></div>`));
+    if(isSpread) stats.append(el(`<div class="stat"><div class="s-lbl">Current</div><div class="s-val num">${fmt(m.latest)}</div></div>`));
+    stats.append(el(`<div class="stat"><div class="s-lbl">Range high</div><div class="s-val num">${fmt(hi)}</div></div>`));
+    stats.append(el(`<div class="stat"><div class="s-lbl">Range low</div><div class="s-val num">${fmt(lo)}</div></div>`));
+    stats.append(el(`<div class="stat"><div class="s-lbl">Average</div><div class="s-val num">${fmt(avg)}</div></div>`));
     stats.append(el(`<div class="stat"><div class="s-lbl">Percentile</div><div class="s-val num">${pctile.toFixed(0)}%</div></div>`));
     c.append(stats);
   }
@@ -481,8 +527,9 @@ function exportMatrixCSV(id){
   const blob=new Blob([csv],{type:'text/csv'}); const url=URL.createObjectURL(blob);
   const a=document.createElement('a'); a.href=url; a.download=`ratelens-${id}-${fs.matrixFreq.toLowerCase().replace('-','')}.csv`; a.click(); URL.revokeObjectURL(url);
 }
+function histSeries(id){ const f=FAMILIES[id], k=famState(id).selectedTenor; return [...f.tenors,...(f.spreads||[])].find(x=>x[0]===k)||f.tenors[0]; }
 function histWindow(id){
-  const fs=famState(id); const t=FAMILIES[id].tenors.find(x=>x[0]===fs.selectedTenor)||FAMILIES[id].tenors[0];
+  const fs=famState(id); const t=histSeries(id);
   const arr=DATA.byId[t[3]]||[]; const N=arr.length;
   const span={'1Y':252,'5Y':1260,'Max':N}[fs.range]||N;
   const start=Math.max(0,N-span);
@@ -496,25 +543,13 @@ function axisOpts(fmtFn){ return {grid:{color:'#E4E5E7',lineWidth:1},border:{col
 function destroyChart(cid){ if(charts[cid]){ charts[cid].destroy(); delete charts[cid]; } }
 function drawPending(){ pending.forEach(fn=>{try{fn();}catch(e){console.warn(e);}}); pending=[]; }
 
-function curveShades(dates){
-  const sorted=[...dates].sort((a,b)=>a-b);
-  const map={}; sorted.forEach((off,i)=>{ map[off]=SHADES[Math.min(i,SHADES.length-1)]; }); return map;
-}
-function drawCurveChart(id,cid,offsets){
+function drawCurveChart(id,cid,curves){
   destroyChart(cid); const cv=document.getElementById(cid); if(!cv||!cv.clientWidth) return;
-  const f=FAMILIES[id]; const maxIdx=DATA.dateAxis.length-1;
-  const tenors=f.tenors.filter(t=>DATA.byId[t[3]]);
-  const labels=tenors.map(t=>t[2]);
-  const shadeMap=curveShades(offsets);
-  const ds=offsets.filter(o=>maxIdx-o>=0).map(off=>{
-    const isToday=off===0; const color=shadeMap[off];
-    const d=DATA.dateAxis[maxIdx-off];
-    return {label: off===0?('Today '+fmtShort(d)):fmtRow(d),
-      data:tenors.map(t=>DATA.byId[t[3]][maxIdx-off]),
-      borderColor:color,backgroundColor:color,borderWidth:isToday?3:2,
-      pointRadius:isToday?3.5:0,pointBackgroundColor:color,tension:.25};
-  });
-  charts[cid]=new Chart(cv,{type:'line',data:{labels,datasets:ds},options:baseOpts(v=>v+'')});
+  const tenors=FAMILIES[id].tenors.filter(t=>DATA.byId[t[3]]);
+  const ds=curves.map(v=>({label:v.label,data:tenors.map(t=>DATA.byId[t[3]][v.idx]),
+    borderColor:v.color,backgroundColor:v.color,borderWidth:v.today?3:2,
+    pointRadius:v.today?3.5:0,pointBackgroundColor:v.color,tension:.25}));
+  charts[cid]=new Chart(cv,{type:'line',data:{labels:tenors.map(t=>t[2]),datasets:ds},options:baseOpts(v=>v+'')});
 }
 function drawLevelsChart(id,cid){
   destroyChart(cid); const cv=document.getElementById(cid); if(!cv||!cv.clientWidth) return;
@@ -529,34 +564,38 @@ function drawLevelsChart(id,cid){
 function histWindowAll(id,span){ const N=DATA.dateAxis.length; const start=Math.max(0,N-span); const idxs=[]; for(let i=start;i<N;i++) idxs.push(i); return {idxs,dates:idxs.map(i=>DATA.dateAxis[i])}; }
 function drawHistChart(id,cid){
   destroyChart(cid); const cv=document.getElementById(cid); if(!cv||!cv.clientWidth) return;
-  const w=histWindow(id);
+  const w=histWindow(id), bp=(FAMILIES[id].spreads||[]).includes(w.tenor);
   charts[cid]=new Chart(cv,{type:'line',data:{labels:w.dates.map(w.dates.length>420?fmtLong:fmtShort),
-    datasets:[{label:w.tenor[1],data:w.vals,borderColor:NAVY,backgroundColor:'rgba(133,183,235,.28)',borderWidth:2,fill:true,pointRadius:0,pointHoverRadius:5,tension:.25}]},
-    options:baseOpts(v=>v,true)});
+    datasets:[{label:w.tenor[1],data:w.vals,unit:bp?'bp':'%',borderColor:NAVY,backgroundColor:'rgba(133,183,235,.28)',borderWidth:2,
+      fill:bp?{target:'origin',above:'rgba(133,183,235,.28)',below:'rgba(180,70,47,.18)'}:true,pointRadius:0,pointHoverRadius:5,tension:.25}]},
+    options:baseOpts(v=>v,!bp,bp)});
 }
 function fmtLong(d){ return MON[d.getMonth()]+' '+String(d.getFullYear()).slice(2); }
-function baseOpts(xfmt,zero){
+function baseOpts(xfmt,zero,bp){
+  const y=axisOpts(v=> bp ? Math.round(v)+'bp' : Number(v).toFixed(2)+'%');
+  if(zero) Object.assign(y,{min:0,beginAtZero:true});
+  if(bp) y.grid={color:c=>c.tick&&c.tick.value===0?'#29404E':'#E4E5E7',lineWidth:1};
   return {responsive:true,maintainAspectRatio:false,interaction:{mode:'index',intersect:false},
     plugins:{legend:{display:false},tooltip:{enabled:false,external:extTooltip}},
     scales:{x:axisOpts(function(v){return this.getLabelForValue(v);}),
-      y:Object.assign(axisOpts(v=>Number(v).toFixed(2)+'%'),zero?{min:0,beginAtZero:true}:{})}};
+      y}};
 }
 
 let _tt=null;
 function extTooltip(ctx){
   const {chart,tooltip}=ctx;
-  if(!_tt){ _tt=document.createElement('div'); _tt.style.cssText='position:fixed;pointer-events:none;opacity:0;transition:opacity .1s;background:#fff;border:.5px solid #e2e5ea;border-left:3px solid #12284C;border-radius:8px;padding:9px 14px 9px 12px;width:230px;box-shadow:0 4px 12px rgba(0,0,0,.12);z-index:60;font-family:'+FONT; document.body.appendChild(_tt); }
+  if(!_tt){ _tt=document.createElement('div'); _tt.style.cssText='position:fixed;pointer-events:none;opacity:0;transition:opacity .1s;background:#fff;border:.5px solid #e2e5ea;border-left:3px solid #12284C;border-radius:8px;padding:9px 14px 9px 12px;width:270px;box-shadow:0 4px 12px rgba(0,0,0,.12);z-index:60;font-family:'+FONT; document.body.appendChild(_tt); }
   if(tooltip.opacity===0){ _tt.style.opacity=0; return; }
   const title=tooltip.title[0]||'';
   let html=`<div style="font-size:11px;font-weight:700;color:#12284C;letter-spacing:.06em;text-transform:uppercase;margin-bottom:7px">${title}</div>`;
   tooltip.dataPoints.forEach(dp=>{
     const col=dp.dataset.borderColor;
-    html+=`<div style="display:flex;gap:7px;align-items:center;padding:2px 0"><span style="width:9px;height:9px;border-radius:2px;background:${col}"></span><span style="font-size:12px;color:#12284C;opacity:.6;flex:1">${dp.dataset.label}</span><span style="font-size:12px;font-weight:700;color:#12284C;font-variant-numeric:tabular-nums">${Number(dp.raw).toFixed(2)}%</span></div>`;
+    html+=`<div style="display:flex;gap:7px;align-items:center;padding:2px 0"><span style="width:9px;height:9px;border-radius:2px;background:${col}"></span><span style="font-size:12px;color:#12284C;opacity:.6;flex:1">${dp.dataset.label}</span><span style="font-size:12px;font-weight:700;color:#12284C;font-variant-numeric:tabular-nums">${dp.raw==null?'—':dp.dataset.unit==='bp'?dp.raw+'bp':Number(dp.raw).toFixed(2)+'%'}</span></div>`;
   });
   _tt.innerHTML=html; _tt.style.opacity=1;
   const r=chart.canvas.getBoundingClientRect();
   let x=r.left+tooltip.caretX+14, y=r.top+tooltip.caretY;
-  if(x+240>window.innerWidth) x=r.left+tooltip.caretX-244;
+  if(x+280>window.innerWidth) x=r.left+tooltip.caretX-284;
   y=Math.max(8,Math.min(window.innerHeight-90,y-40));
   _tt.style.left=x+'px'; _tt.style.top=y+'px';
 }
